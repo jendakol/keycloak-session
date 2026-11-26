@@ -144,6 +144,7 @@ CREATE INDEX sessions_expires_at ON sessions (expires_at);
   - don't put the role into the default roles;
   - prefer a dedicated realm over `master`.
 - A realm move changes `iss`/`sub`, so the stored `external_id`s must be rewritten first.
+- `tests/keycloak/realm.json` is a working minimal realm (client, role mapper, one user with and one without the role).
 
 ## Testing your app
 
@@ -170,4 +171,6 @@ Deliberately out of scope for small single-operator deployments:
 
 - `cargo test` runs the unit tests, the HTTP tests and the full login against a mock IdP;
   `cargo test --features dev-login` adds the dev-login tests.
-- The RSA keys in `src/tests/` and the client secret in the tests are test-only.
+- `cargo test --test keycloak -- --ignored` runs the login and logout against a real Keycloak started by
+  testcontainers. It needs Docker.
+- The RSA keys in `src/tests/`, the client secret and the passwords in `tests/keycloak/realm.json` are test-only.

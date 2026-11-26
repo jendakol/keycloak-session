@@ -18,6 +18,8 @@ Future consumers are small backends, which will probably use Postgres.
 
 - `cargo test` runs the unit tests, the HTTP tests in `src/tests.rs` and the mock IdP tests in `src/tests/idp.rs`.
 - `cargo test --features dev-login` also runs the dev-login tests.
+- `cargo test --test keycloak -- --ignored` runs the login and logout against a real Keycloak (testcontainers, needs
+  Docker, ~20 s). Run it after any change to the flow or to `Oidc`.
 - `cargo clippy --all-targets` and `cargo clippy --all-targets --features dev-login,test-support` must both report 0 warnings.
 - `cargo fmt --all` formats the code; the style is in `.rustfmt.toml`. Run it before every commit.
 
@@ -51,6 +53,10 @@ Future consumers are small backends, which will probably use Postgres.
 - **`src/tests/idp.rs`**
   - The full login against a mock IdP (discovery, JWKS, token endpoint), signed with the test-only keys in `src/tests/`.
   - The JWKS-rotation retry is not covered, because a forced refresh needs metadata older than 10 s.
+- **`tests/keycloak.rs`**
+  - Login, SSO, logout and a user without the role against Keycloak, through the public API only.
+  - testcontainers starts the Keycloak image pinned in the test and imports `tests/keycloak/realm.json`.
+  - Keycloak never calls the app: the test plays the browser with reqwest and fills in the login form.
 
 Deliberate decisions (don't revisit without a reason):
 - Account ids are `i64`, not an associated type. The store maps them to its own key type.
@@ -69,11 +75,14 @@ These are not done. Ask the user before starting any of them:
 - `tracing` instead of `log`.
 - Pluggable storage for login state, so the library can run on several replicas.
 - Repository setup: a `LICENSE` file (Apache-2.0 per `Cargo.toml`), a remote, CI and the `publish` flag.
-- No test runs against a real Keycloak; only the mock IdP in `src/tests/idp.rs` covers the flow.
-- CI needs a secret-scanner allowlist for the test keys in `src/tests/*.pem`.
+  - CI needs Docker for the Keycloak test, `NO_PROXY=127.0.0.1,localhost` if it runs behind a proxy, and a secret-scanner
+    allowlist for the test keys in `src/tests/*.pem` and `tests/keycloak/realm.json`.
 
 ## Security
 
 - This is security-sensitive code. Any change to the flow, the cookies, the CSRF check or the token validation needs a test, and should get an adversarial review.
 - Logs contain account ids and `sub` only, never tokens, secrets, cookie values or the CSRF token.
-- Never commit a real client secret. Tests use dummy values only, including the RSA keys in `src/tests/`.
+- Never commit a real client secret. Tests use dummy values only: the RSA keys in `src/tests/`, `test-secret` and the
+  passwords in `tests/keycloak/realm.json`.
+- This repo is public. Commit nothing sensitive: no real names, passwords, secrets, private URLs or hosts, and no personal
+  details beyond the author name in the commits.

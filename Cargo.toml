@@ -26,6 +26,10 @@ subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["sync"] }
 
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies"] }
+testcontainers = { version = "0.28", features = ["watchdog"] }
+
 [features]
 # Debug login without Keycloak; also needs `Environment::Local` at runtime. Never enable in release builds.
 dev-login = []
