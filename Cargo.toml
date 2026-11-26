@@ -1,0 +1,33 @@
+[package]
+name = "keycloak-session"
+version = "0.1.0"
+edition = "2021"
+description = "Keycloak (OIDC) login with server-side sessions and CSRF protection for Actix-web"
+license = "Apache-2.0"
+readme = "README.md"
+publish = false
+
+[dependencies]
+actix-web = "4.11"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = "0.4.42"
+hex = "0.4.3"
+hmac = "0.12"
+log = "0.4"
+openidconnect = "4"
+rand = "0.8"
+# rustls for the openidconnect HTTP client
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+
+[features]
+# Debug login without Keycloak; also needs `Environment::Local` at runtime. Never enable in release builds.
+dev-login = []
+# `Authenticator::create_session` for tests; enable it from dev-dependencies only.
+test-support = []
