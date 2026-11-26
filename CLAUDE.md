@@ -16,7 +16,7 @@ Future consumers are small backends, which will probably use Postgres.
 
 ## Commands
 
-- `cargo test` runs the unit tests and the HTTP tests in `src/tests.rs`.
+- `cargo test` runs the unit tests, the HTTP tests in `src/tests.rs` and the mock IdP tests in `src/tests/idp.rs`.
 - `cargo test --features dev-login` also runs the dev-login tests.
 - `cargo clippy --all-targets` and `cargo clippy --all-targets --features dev-login,test-support` must both report 0 warnings.
 - `cargo fmt --all` formats the code; the style is in `.rustfmt.toml`. Run it before every commit.
@@ -48,6 +48,9 @@ Future consumers are small backends, which will probably use Postgres.
 - **`src/tests.rs`**
   - HTTP tests against an in-memory `MemoryStore`.
   - The `fail_find` and `fail_delete` flags simulate store failures.
+- **`src/tests/idp.rs`**
+  - The full login against a mock IdP (discovery, JWKS, token endpoint), signed with the test-only keys in `src/tests/`.
+  - The JWKS-rotation retry is not covered, because a forced refresh needs metadata older than 10 s.
 
 Deliberate decisions (don't revisit without a reason):
 - Account ids are `i64`, not an associated type. The store maps them to its own key type.
@@ -66,10 +69,11 @@ These are not done. Ask the user before starting any of them:
 - `tracing` instead of `log`.
 - Pluggable storage for login state, so the library can run on several replicas.
 - Repository setup: a `LICENSE` file (Apache-2.0 per `Cargo.toml`), a remote, CI and the `publish` flag.
-- The Keycloak round trip (discovery, token exchange, ID token checks) has no automated test.
+- No test runs against a real Keycloak; only the mock IdP in `src/tests/idp.rs` covers the flow.
+- CI needs a secret-scanner allowlist for the test keys in `src/tests/*.pem`.
 
 ## Security
 
 - This is security-sensitive code. Any change to the flow, the cookies, the CSRF check or the token validation needs a test, and should get an adversarial review.
 - Logs contain account ids and `sub` only, never tokens, secrets, cookie values or the CSRF token.
-- Never commit a real client secret. Tests use dummy values only.
+- Never commit a real client secret. Tests use dummy values only, including the RSA keys in `src/tests/`.

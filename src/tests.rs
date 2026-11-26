@@ -1,4 +1,6 @@
-//! HTTP behaviour over an in-memory store; the Keycloak round trip itself is not covered here.
+//! HTTP behaviour over an in-memory store; `idp` runs the full login against a mock IdP.
+
+mod idp;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

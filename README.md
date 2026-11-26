@@ -168,4 +168,6 @@ Deliberately out of scope for small single-operator deployments:
 
 ## Development
 
-- `cargo test` runs the unit tests and the HTTP tests; `cargo test --features dev-login` adds the dev-login tests.
+- `cargo test` runs the unit tests, the HTTP tests and the full login against a mock IdP;
+  `cargo test --features dev-login` adds the dev-login tests.
+- The RSA keys in `src/tests/` and the client secret in the tests are test-only.
