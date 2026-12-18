@@ -1,14 +1,8 @@
-//! The session extractor and its error responses.
+//! The session lookup, the CSRF check and the error type behind the framework extractors.
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 
-use actix_web::dev::Payload;
-use actix_web::http::{Method, StatusCode};
-use actix_web::{web, FromRequest, HttpRequest, HttpResponse, ResponseError};
-use log::{debug, error, warn};
-use serde::Serialize;
+use log::{debug, warn};
 
 use crate::oidc::{csrf_matches, hash_session_id};
 use crate::store::{StoreError, StoredSession};
@@ -68,74 +62,55 @@ impl AuthError {
     }
 }
 
-#[derive(Serialize)]
-struct Body {
-    code: &'static str,
-}
-
-impl ResponseError for AuthError {
-    fn status_code(&self) -> StatusCode {
+impl AuthError {
+    pub(crate) fn status(self) -> u16 {
         match self {
-            AuthError::Unauthenticated => StatusCode::UNAUTHORIZED,
-            AuthError::CsrfInvalid => StatusCode::FORBIDDEN,
-            AuthError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            AuthError::Unauthenticated => 401,
+            AuthError::CsrfInvalid => 403,
+            AuthError::Internal => 500,
         }
     }
 
-    fn error_response(&self) -> HttpResponse {
-        HttpResponse::build(self.status_code()).json(Body { code: self.code() })
+    /// The JSON body: `{"code": "..."}`.
+    pub(crate) fn json_body(self) -> String {
+        serde_json::json!({ "code": self.code() }).to_string()
     }
 }
 
-fn is_safe_method(method: &Method) -> bool {
-    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
-}
-
 /// None without a cookie or a valid session; a store failure is an error, never "no session".
-pub(crate) async fn find_session(req: &HttpRequest, auth: &Authenticator) -> Result<Option<StoredSession>, StoreError> {
-    let Some(cookie) = req.cookie(auth.session_cookie_name()) else {
+pub(crate) async fn find_session(auth: &Authenticator, session_cookie: Option<&str>) -> Result<Option<StoredSession>, StoreError> {
+    let Some(cookie) = session_cookie else {
         return Ok(None);
     };
-    let session = auth.store().find_valid_session(&hash_session_id(cookie.value())).await?;
+    let session = auth.store().find_valid_session(&hash_session_id(cookie)).await?;
     // The store should filter expired sessions; checked again to fail closed
     Ok(session.filter(|s| s.expires_at > chrono::Utc::now()))
 }
 
-impl FromRequest for AuthSession {
-    type Error = actix_web::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self, Self::Error>>>>;
+/// The one authentication path for every framework: for unsafe methods the CSRF header must match as well.
+pub(crate) async fn authenticate(
+    auth: &Authenticator,
+    session_cookie: Option<&str>,
+    safe_method: bool,
+    csrf_header: Option<&str>,
+) -> Result<AuthSession, AuthError> {
+    let session = match find_session(auth, session_cookie).await {
+        Ok(session) => session.ok_or(AuthError::Unauthenticated)?,
+        Err(e) => {
+            warn!("Could not look up the session: {}", e);
+            return Err(AuthError::Internal);
+        }
+    };
 
-    fn from_request(req: &HttpRequest, _payload: &mut Payload) -> Self::Future {
-        let req = req.clone();
-
-        Box::pin(async move {
-            let auth = req.app_data::<web::Data<Authenticator>>().cloned().ok_or_else(|| {
-                error!("Authenticator is not registered: call Authenticator::configure on the App");
-                actix_web::error::ErrorInternalServerError("Missing auth configuration")
-            })?;
-
-            let session = match find_session(&req, &auth).await {
-                Ok(session) => session.ok_or(AuthError::Unauthenticated)?,
-                Err(e) => {
-                    warn!("Could not look up the session: {}", e);
-                    return Err(AuthError::Internal.into());
-                }
-            };
-
-            if !is_safe_method(req.method()) {
-                let header = req.headers().get(CSRF_HEADER).and_then(|h| h.to_str().ok());
-                if !csrf_matches(&session.csrf_token, header) {
-                    debug!("CSRF token mismatch for account {}", session.account_id);
-                    return Err(AuthError::CsrfInvalid.into());
-                }
-            }
-
-            Ok(AuthSession {
-                account_id: session.account_id,
-                csrf_token: session.csrf_token,
-            })
-        })
+    if !safe_method && !csrf_matches(&session.csrf_token, csrf_header) {
+        debug!("CSRF token mismatch for account {}", session.account_id);
+        return Err(AuthError::CsrfInvalid);
     }
+
+    Ok(AuthSession {
+        account_id: session.account_id,
+        csrf_token: session.csrf_token,
+    })
 }
 
 #[cfg(test)]

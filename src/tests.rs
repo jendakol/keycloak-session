@@ -6,16 +6,16 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use actix_web::cookie::Cookie;
-use actix_web::http::{header, Method, StatusCode};
-use actix_web::test::{call_service, init_service, read_body, TestRequest};
-use actix_web::{web, App, HttpResponse};
 use async_trait::async_trait;
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::oidc::hash_session_id;
 use crate::*;
+
+#[path = "../tests/support/mod.rs"]
+mod support;
+use support::{call, Req, StatusCode};
 
 #[derive(Default)]
 struct MemoryStore {
@@ -90,58 +90,8 @@ fn setup(config: AuthConfig) -> (Authenticator, Arc<MemoryStore>) {
     (Authenticator::new(config, store.clone()).unwrap(), store)
 }
 
-async fn whoami(session: AuthSession) -> HttpResponse {
-    HttpResponse::Ok().json(json!({ "account": session.account_id }))
-}
-
-/// Stands for the SPA fallback; tells "not handled here" apart from a handler's own 404.
-async fn fallback() -> HttpResponse {
-    HttpResponse::ImATeapot().finish()
-}
-
-struct Response {
-    status: StatusCode,
-    location: Option<String>,
-    cookies: Vec<Cookie<'static>>,
-    body: Vec<u8>,
-}
-
-impl Response {
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap()
-    }
-
-    fn cookie(&self, name: &str) -> &Cookie<'static> {
-        self.cookies
-            .iter()
-            .find(|c| c.name() == name)
-            .unwrap_or_else(|| panic!("no cookie {name}"))
-    }
-}
-
-async fn call(auth: &Authenticator, req: TestRequest) -> Response {
-    let app = init_service(
-        App::new()
-            .configure(|cfg| auth.configure(cfg))
-            .route("/whoami", web::get().to(whoami))
-            .route("/whoami", web::post().to(whoami))
-            .default_service(web::to(fallback)),
-    )
-    .await;
-    let res = call_service(&app, req.to_request()).await;
-    let status = res.status();
-    let location = res.headers().get(header::LOCATION).map(|v| v.to_str().unwrap().to_string());
-    let cookies = res.response().cookies().map(|c| c.into_owned()).collect();
-    Response {
-        status,
-        location,
-        cookies,
-        body: read_body(res).await.to_vec(),
-    }
-}
-
-fn with_session(req: TestRequest, auth: &Authenticator, session: &NewSession) -> TestRequest {
-    req.cookie(Cookie::new(auth.session_cookie_name().to_string(), session.id.clone()))
+fn with_session(req: Req, auth: &Authenticator, session: &NewSession) -> Req {
+    req.cookie(auth.session_cookie_name(), &session.id)
 }
 
 #[test]
@@ -168,47 +118,43 @@ fn invalid_config_is_refused() {
     assert!(Authenticator::new(AuthConfig::new(""), store).is_err());
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn no_session_is_401_json() {
     let (auth, _) = setup(local_config());
-    let res = call(&auth, TestRequest::get().uri("/whoami")).await;
+    let res = call(&auth, Req::get("/whoami")).await;
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
     assert_eq!(res.json(), json!({"code": "unauthenticated"}));
 
-    let res = call(
-        &auth,
-        TestRequest::get().uri("/whoami").cookie(Cookie::new("app-session", "forged")),
-    )
-    .await;
+    let res = call(&auth, Req::get("/whoami").cookie("app-session", "forged")).await;
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn valid_session_passes_safe_methods_without_csrf() {
     let (auth, _) = setup(local_config());
     let session = auth.create_session(7).await.unwrap();
-    let res = call(&auth, with_session(TestRequest::get().uri("/whoami"), &auth, &session)).await;
+    let res = call(&auth, with_session(Req::get("/whoami"), &auth, &session)).await;
     assert_eq!(res.status, StatusCode::OK);
     assert_eq!(res.json(), json!({"account": 7}));
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn unsafe_method_needs_the_csrf_header() {
     let (auth, _) = setup(local_config());
     let session = auth.create_session(7).await.unwrap();
 
-    let res = call(&auth, with_session(TestRequest::post().uri("/whoami"), &auth, &session)).await;
+    let res = call(&auth, with_session(Req::post("/whoami"), &auth, &session)).await;
     assert_eq!(res.status, StatusCode::FORBIDDEN);
     assert_eq!(res.json(), json!({"code": "csrf_invalid"}));
 
-    let wrong = with_session(TestRequest::post().uri("/whoami"), &auth, &session).insert_header((CSRF_HEADER, "nope"));
+    let wrong = with_session(Req::post("/whoami"), &auth, &session).header(CSRF_HEADER, "nope");
     assert_eq!(call(&auth, wrong).await.status, StatusCode::FORBIDDEN);
 
-    let ok = with_session(TestRequest::post().uri("/whoami"), &auth, &session).insert_header(("X-CSRF-Token", session.csrf_token.clone()));
+    let ok = with_session(Req::post("/whoami"), &auth, &session).header("X-CSRF-Token", &session.csrf_token);
     assert_eq!(call(&auth, ok).await.status, StatusCode::OK);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn expired_session_is_rejected_even_if_the_store_returns_it() {
     let (auth, store) = setup(local_config());
     let session = auth.create_session(7).await.unwrap();
@@ -220,70 +166,123 @@ async fn expired_session_is_rejected_even_if_the_store_returns_it() {
         .unwrap()
         .expires_at = Utc::now() - chrono::Duration::seconds(1);
 
-    let res = call(&auth, with_session(TestRequest::get().uri("/whoami"), &auth, &session)).await;
+    let res = call(&auth, with_session(Req::get("/whoami"), &auth, &session)).await;
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
 }
 
-#[actix_web::test]
+/// With axum a missing `Authenticator` in the state is a compile error, so this exists for Actix only.
+#[cfg(feature = "actix")]
+#[tokio::test]
 async fn extractor_without_configure_fails_closed() {
+    use actix_web::test::{call_service, init_service, TestRequest};
+    use actix_web::{web, App, HttpResponse};
+
+    async fn whoami(_: AuthSession) -> HttpResponse {
+        HttpResponse::Ok().finish()
+    }
     let app = init_service(App::new().route("/whoami", web::get().to(whoami))).await;
     let res = call_service(&app, TestRequest::get().uri("/whoami").to_request()).await;
-    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(res.status(), actix_web::http::StatusCode::INTERNAL_SERVER_ERROR);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn login_unconfigured_is_503() {
     let (auth, _) = setup(local_config());
     assert!(!auth.is_enabled());
-    assert_eq!(
-        call(&auth, TestRequest::get().uri("/auth/login")).await.status,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    assert_eq!(call(&auth, Req::get("/auth/login")).await.status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
-#[actix_web::test]
-async fn wrong_method_falls_through() {
+#[tokio::test]
+async fn wrong_method_is_not_handled() {
     let (auth, _) = setup(local_config());
-    // like the route macros: other services (the SPA fallback) still get the request
-    assert_eq!(
-        call(&auth, TestRequest::post().uri("/auth/login")).await.status,
+    // Actix: the method guards let other services (the SPA fallback) get the request, like the route macros.
+    // axum: the matched path answers 405 itself.
+    let expected = if cfg!(feature = "actix") {
         StatusCode::IM_A_TEAPOT
-    );
-    assert_eq!(
-        call(&auth, TestRequest::get().uri("/auth/logout")).await.status,
-        StatusCode::IM_A_TEAPOT
-    );
+    } else {
+        StatusCode::METHOD_NOT_ALLOWED
+    };
+    assert_eq!(call(&auth, Req::post("/auth/login")).await.status, expected);
+    assert_eq!(call(&auth, Req::get("/auth/logout")).await.status, expected);
+    // HEAD must not run the login flow either
+    assert_eq!(call(&auth, Req::head("/auth/login")).await.status, expected);
+    assert_eq!(call(&auth, Req::head("/auth/callback?code=c&state=s")).await.status, expected);
 }
 
-#[actix_web::test]
+#[tokio::test]
+async fn cleared_cookie_has_the_security_attributes_in_prod() {
+    let (auth, _) = setup(AuthConfig::new("app"));
+    let res = call(&auth, Req::post("/auth/logout")).await;
+    let cookie = res.cookie("__Host-app-session");
+    assert_eq!(cookie.value, "");
+    assert_eq!(cookie.max_age, Some(0));
+    assert_eq!(cookie.path.as_deref(), Some("/"));
+    assert!(cookie.secure && cookie.http_only);
+    assert_eq!(cookie.same_site.as_deref(), Some("Lax"));
+}
+
+#[tokio::test]
+async fn cleared_cookie_has_the_security_attributes_locally() {
+    let (auth, _) = setup(local_config());
+    let res = call(&auth, Req::post("/auth/logout")).await;
+    let cookie = res.cookie("app-session");
+    assert_eq!(cookie.path.as_deref(), Some("/"));
+    assert!(!cookie.secure && cookie.http_only);
+    assert_eq!(cookie.same_site.as_deref(), Some("Lax"));
+}
+
+#[tokio::test]
+async fn logout_form_content_type_is_case_insensitive() {
+    let (auth, store) = setup(local_config());
+    let session = auth.create_session(7).await.unwrap();
+    let mut req = with_session(Req::post("/auth/logout"), &auth, &session).form(&[("csrf_token", &session.csrf_token)]);
+    for (name, value) in &mut req.headers {
+        if name.eq_ignore_ascii_case("content-type") {
+            *value = value.to_uppercase();
+        }
+    }
+    assert_eq!(call(&auth, req).await.status, StatusCode::FOUND);
+    assert!(store.sessions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn wrong_csrf_header_wins_over_a_correct_form_field() {
+    let (auth, store) = setup(local_config());
+    let session = auth.create_session(7).await.unwrap();
+    let req = with_session(Req::post("/auth/logout"), &auth, &session)
+        .header(CSRF_HEADER, "nope")
+        .form(&[("csrf_token", &session.csrf_token)]);
+    assert_eq!(call(&auth, req).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(store.sessions.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn callback_unconfigured_fails_and_clears_the_state_cookie() {
     let (auth, _) = setup(local_config());
-    let res = call(&auth, TestRequest::get().uri("/auth/callback?code=c&state=s")).await;
+    let res = call(&auth, Req::get("/auth/callback?code=c&state=s")).await;
     assert_eq!(res.status, StatusCode::FOUND);
     assert_eq!(res.location.as_deref(), Some("/login?error=failed"));
     let cleared = res.cookie("app-oidc");
-    assert_eq!(cleared.max_age(), Some(actix_web::cookie::time::Duration::ZERO));
-    assert_eq!(cleared.path(), Some("/auth"));
+    assert_eq!(cleared.max_age, Some(0));
+    assert_eq!(cleared.path.as_deref(), Some("/auth"));
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn callback_rejects_missing_and_forged_state_cookies() {
     let (auth, store) = setup(enabled_config());
     assert!(auth.is_enabled());
 
-    let res = call(&auth, TestRequest::get().uri("/auth/callback?code=c&state=s")).await;
+    let res = call(&auth, Req::get("/auth/callback?code=c&state=s")).await;
     assert_eq!(res.location.as_deref(), Some("/login?error=failed"));
 
-    let forged = TestRequest::get()
-        .uri("/auth/callback?code=c&state=s")
-        .cookie(Cookie::new("__Host-app-oidc", "s.n.v.1.00ff"));
+    let forged = Req::get("/auth/callback?code=c&state=s").cookie("__Host-app-oidc", "s.n.v.1.00ff");
     let res = call(&auth, forged).await;
     assert_eq!(res.location.as_deref(), Some("/login?error=failed"));
     assert!(res.cookies.is_empty());
     assert!(store.sessions.lock().unwrap().is_empty());
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn callback_state_mismatch_fails() {
     let (auth, _) = setup(enabled_config());
     let now = std::time::SystemTime::now()
@@ -291,13 +290,11 @@ async fn callback_state_mismatch_fails() {
         .unwrap()
         .as_secs();
     let cookie = auth.oidc().sign(&format!("other.n.v.{now}"));
-    let req = TestRequest::get()
-        .uri("/auth/callback?code=c&state=s")
-        .cookie(Cookie::new("__Host-app-oidc", cookie));
+    let req = Req::get("/auth/callback?code=c&state=s").cookie("__Host-app-oidc", &cookie);
     assert_eq!(call(&auth, req).await.location.as_deref(), Some("/login?error=failed"));
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn callback_idp_error_needs_our_state() {
     let (auth, _) = setup(enabled_config());
     let now = std::time::SystemTime::now()
@@ -305,7 +302,7 @@ async fn callback_idp_error_needs_our_state() {
         .unwrap()
         .as_secs();
     let cookie = auth.oidc().sign(&format!("s.n.v.{now}"));
-    let req = |uri: &str| TestRequest::get().uri(uri).cookie(Cookie::new("__Host-app-oidc", cookie.clone()));
+    let req = |uri: &str| Req::get(uri).cookie("__Host-app-oidc", &cookie);
 
     let res = call(&auth, req("/auth/callback?error=access_denied&state=s")).await;
     assert_eq!(res.location.as_deref(), Some("/login?error=denied"));
@@ -317,110 +314,98 @@ async fn callback_idp_error_needs_our_state() {
         assert_eq!(res.location.as_deref(), Some("/login?error=failed"));
         assert!(res.cookies.is_empty());
     }
-    let res = call(&auth, TestRequest::get().uri("/auth/callback?error=access_denied&state=s")).await;
+    let res = call(&auth, Req::get("/auth/callback?error=access_denied&state=s")).await;
     assert_eq!(res.location.as_deref(), Some("/login?error=failed"));
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn custom_paths_are_used() {
     let (auth, _) = setup(AuthConfig {
         route_prefix: "/sso".into(),
         login_path: "/signin".into(),
         ..local_config()
     });
-    let res = call(&auth, TestRequest::get().uri("/sso/callback")).await;
+    let res = call(&auth, Req::get("/sso/callback")).await;
     assert_eq!(res.location.as_deref(), Some("/signin?error=failed"));
-    assert_eq!(res.cookie("app-oidc").path(), Some("/sso"));
-    assert_eq!(
-        call(&auth, TestRequest::get().uri("/auth/callback")).await.status,
-        StatusCode::IM_A_TEAPOT
-    );
+    assert_eq!(res.cookie("app-oidc").path.as_deref(), Some("/sso"));
+    assert_eq!(call(&auth, Req::get("/auth/callback")).await.status, StatusCode::IM_A_TEAPOT);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn logout_with_csrf_header_deletes_the_session() {
     let (auth, store) = setup(local_config());
     let session = auth.create_session(7).await.unwrap();
-    let req =
-        with_session(TestRequest::post().uri("/auth/logout"), &auth, &session).insert_header((CSRF_HEADER, session.csrf_token.clone()));
+    let req = with_session(Req::post("/auth/logout"), &auth, &session).header(CSRF_HEADER, &session.csrf_token);
     let res = call(&auth, req).await;
     assert_eq!(res.status, StatusCode::FOUND);
     assert_eq!(res.location.as_deref(), Some("/login"));
     let cleared = res.cookie("app-session");
-    assert_eq!((cleared.value(), cleared.path()), ("", Some("/")));
-    assert_eq!(cleared.max_age(), Some(actix_web::cookie::time::Duration::ZERO));
+    assert_eq!((cleared.value.as_str(), cleared.path.as_deref()), ("", Some("/")));
+    assert_eq!(cleared.max_age, Some(0));
     assert!(store.sessions.lock().unwrap().is_empty());
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn logout_clears_the_cookie_even_when_the_delete_fails() {
     let (auth, store) = setup(local_config());
     let session = auth.create_session(7).await.unwrap();
     store.fail_delete.store(true, Ordering::Relaxed);
-    let req =
-        with_session(TestRequest::post().uri("/auth/logout"), &auth, &session).insert_header((CSRF_HEADER, session.csrf_token.clone()));
+    let req = with_session(Req::post("/auth/logout"), &auth, &session).header(CSRF_HEADER, &session.csrf_token);
     let res = call(&auth, req).await;
     assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
     let cleared = res.cookie("app-session");
-    assert_eq!(
-        (cleared.value(), cleared.max_age()),
-        ("", Some(actix_web::cookie::time::Duration::ZERO))
-    );
+    assert_eq!((cleared.value.as_str(), cleared.max_age), ("", Some(0)));
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn store_read_failure_is_500_not_logged_out() {
     let (auth, store) = setup(local_config());
     let session = auth.create_session(7).await.unwrap();
     store.fail_find.store(true, Ordering::Relaxed);
 
-    let res = call(&auth, with_session(TestRequest::get().uri("/whoami"), &auth, &session)).await;
+    let res = call(&auth, with_session(Req::get("/whoami"), &auth, &session)).await;
     assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(res.json(), json!({"code": "internal_error"}));
 
-    let req =
-        with_session(TestRequest::post().uri("/auth/logout"), &auth, &session).insert_header((CSRF_HEADER, session.csrf_token.clone()));
+    let req = with_session(Req::post("/auth/logout"), &auth, &session).header(CSRF_HEADER, &session.csrf_token);
     let res = call(&auth, req).await;
     assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(res.location, None);
     let cleared = res.cookie("app-session");
-    assert_eq!(
-        (cleared.value(), cleared.max_age()),
-        ("", Some(actix_web::cookie::time::Duration::ZERO))
-    );
+    assert_eq!((cleared.value.as_str(), cleared.max_age), ("", Some(0)));
     assert_eq!(store.sessions.lock().unwrap().len(), 1);
 
     // without a cookie the store is not asked at all
-    let res = call(&auth, TestRequest::post().uri("/auth/logout")).await;
+    let res = call(&auth, Req::post("/auth/logout")).await;
     assert_eq!(res.location.as_deref(), Some("/login"));
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn logout_with_csrf_form_field() {
     let (auth, store) = setup(local_config());
     let session = auth.create_session(7).await.unwrap();
-    let req = with_session(TestRequest::post().uri("/auth/logout"), &auth, &session).set_form([("csrf_token", session.csrf_token.clone())]);
+    let req = with_session(Req::post("/auth/logout"), &auth, &session).form(&[("csrf_token", &session.csrf_token)]);
     assert_eq!(call(&auth, req).await.status, StatusCode::FOUND);
     assert!(store.sessions.lock().unwrap().is_empty());
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn logout_without_csrf_keeps_the_session() {
     let (auth, store) = setup(local_config());
     let session = auth.create_session(7).await.unwrap();
-    let res = call(&auth, with_session(TestRequest::post().uri("/auth/logout"), &auth, &session)).await;
+    let res = call(&auth, with_session(Req::post("/auth/logout"), &auth, &session)).await;
     assert_eq!(res.status, StatusCode::FORBIDDEN);
     assert_eq!(store.sessions.lock().unwrap().len(), 1);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn logout_without_session_just_redirects() {
     let (auth, _) = setup(local_config());
-    let res = call(&auth, TestRequest::default().method(Method::POST).uri("/auth/logout")).await;
+    let res = call(&auth, Req::post("/auth/logout")).await;
     assert_eq!(res.location.as_deref(), Some("/login"));
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn created_session_has_the_configured_ttl() {
     let (auth, store) = setup(AuthConfig {
         session_ttl: std::time::Duration::from_secs(3 * 3600),
@@ -435,12 +420,12 @@ async fn created_session_has_the_configured_ttl() {
 }
 
 #[cfg(not(feature = "dev-login"))]
-#[actix_web::test]
+#[tokio::test]
 async fn dev_login_is_absent_without_the_feature() {
     let (auth, store) = setup(local_config());
     store.accounts.lock().unwrap().push("x".into());
     assert_eq!(
-        call(&auth, TestRequest::get().uri("/auth/dev-login?account=1")).await.status,
+        call(&auth, Req::get("/auth/dev-login?account=1")).await.status,
         StatusCode::IM_A_TEAPOT
     );
     assert!(store.sessions.lock().unwrap().is_empty());
@@ -450,26 +435,26 @@ async fn dev_login_is_absent_without_the_feature() {
 mod dev_login {
     use super::*;
 
-    #[actix_web::test]
+    #[tokio::test]
     async fn is_404_in_prod() {
         let (auth, store) = setup(AuthConfig::new("app"));
         store.accounts.lock().unwrap().push("x".into());
-        let res = call(&auth, TestRequest::get().uri("/auth/dev-login?account=1")).await;
+        let res = call(&auth, Req::get("/auth/dev-login?account=1")).await;
         assert_eq!(res.status, StatusCode::NOT_FOUND);
         assert!(store.sessions.lock().unwrap().is_empty());
     }
 
-    #[actix_web::test]
+    #[tokio::test]
     async fn logs_in_locally() {
         let (auth, store) = setup(local_config());
         store.accounts.lock().unwrap().push("x".into());
-        let res = call(&auth, TestRequest::get().uri("/auth/dev-login?account=1")).await;
+        let res = call(&auth, Req::get("/auth/dev-login?account=1")).await;
         assert_eq!(res.status, StatusCode::FOUND);
         assert_eq!(res.location.as_deref(), Some("/"));
-        assert!(!res.cookie("app-session").value().is_empty());
+        assert!(!res.cookie("app-session").value.is_empty());
 
         assert_eq!(
-            call(&auth, TestRequest::get().uri("/auth/dev-login?account=2")).await.status,
+            call(&auth, Req::get("/auth/dev-login?account=2")).await.status,
             StatusCode::NOT_FOUND
         );
     }

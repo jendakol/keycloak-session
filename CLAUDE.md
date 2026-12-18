@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-`keycloak-session` is a generic library for Actix-web 4 apps. It provides Keycloak (OIDC) login in the BFF pattern, with server-side sessions and CSRF protection.
+`keycloak-session` is a generic library for Actix-web 4 and axum 0.8 apps (cargo features `actix`, the default, and `axum`). It provides Keycloak (OIDC) login in the BFF pattern, with server-side sessions and CSRF protection.
 
 - The server runs the authorization code flow with PKCE.
 - The SPA only ever gets an http-only session cookie and a CSRF token.
@@ -16,17 +16,20 @@ Future consumers are small backends, which will probably use Postgres.
 
 ## Commands
 
-- `cargo test` runs the unit tests, the HTTP tests in `src/tests.rs` and the mock IdP tests in `src/tests/idp.rs`.
+- `cargo test` runs the unit tests, the HTTP tests in `src/tests.rs` and the mock IdP tests in `src/tests/idp.rs`
+  against Actix (the default feature). `cargo test --no-default-features --features axum` runs the same tests against axum.
+  With both features on, the tests use Actix only.
 - `cargo test --features dev-login` also runs the dev-login tests.
-- `cargo test --test keycloak -- --ignored` runs the login and logout against a real Keycloak (testcontainers, needs
-  Docker, ~20 s). Run it after any change to the flow or to `Oidc`.
-- `cargo clippy --all-targets` and `cargo clippy --all-targets --features dev-login,test-support` must both report 0 warnings.
+- `cargo test --test keycloak -- --ignored` (also with `--no-default-features --features axum`) runs the login and
+  logout against a real Keycloak (testcontainers, needs Docker, ~20 s). Run it after any change to the flow or to `Oidc`.
+- `cargo clippy --all-targets` must report 0 warnings for each of: the default features, `--no-default-features --features axum`,
+  and either of those plus `--features dev-login,test-support`.
 - `cargo fmt --all` formats the code; the style is in `.rustfmt.toml`. Run it before every commit.
 
 ## Architecture
 
 - **`lib.rs`**
-  - `Authenticator`, an `Arc` over its inner state. Build it once outside `HttpServer::new` and register it with `configure`.
+  - `Authenticator`, an `Arc` over its inner state. Build it once outside `HttpServer::new` and register it with `configure` (Actix) or `router` (axum).
   - `create_session` and the `NewSession` re-export exist only under `cfg(any(test, feature = "test-support"))`.
 - **`config.rs`**
   - `AuthConfig` (built with `AuthConfig::new(cookie_prefix)`), `OidcConfig` and `Environment`.
@@ -35,11 +38,17 @@ Future consumers are small backends, which will probably use Postgres.
 - **`oidc.rs`**
   - Discovery, the login and callback flow, ID token checks (RS256 only), the role check, and the end-session URL.
   - `Oidc::new` takes `&AuthConfig` and returns a `ConfigError` on failure. It reads no env variables and never panics.
-- **`routes.rs`**
-  - The login, callback and logout routes, plus dev-login behind the `dev-login` feature.
-  - The signed state cookie, and the in-memory record of used states.
+- **`flow.rs`**
+  - The framework-free login, callback, logout and dev-login (behind the `dev-login` feature). Handlers take plain
+    values (cookie values, CSRF tokens) and return a `Reply` (status, location, `SetCookie`s, text body).
+  - The in-memory record of used login states lives in `oidc.rs` (`consume_state`), not here.
+  - Never import a web framework here. New behavior goes here, the adapters only translate.
+- **`web/`**
+  - `actix_impl.rs` (feature `actix`): `Authenticator::configure`, the method-guarded routes, `FromRequest` and `ResponseError`.
+  - `axum_impl.rs` (feature `axum`): `Authenticator::router`, `FromRequestParts` (needs `Authenticator: FromRef<State>`) and `IntoResponse`.
+  - `mod.rs`: the safe-method check and the `Cookie` header parser (used by axum).
 - **`session.rs`**
-  - The `AuthSession` extractor, which checks the CSRF token on unsafe methods.
+  - `authenticate`, behind the `AuthSession` extractors of both adapters; it checks the CSRF token on unsafe methods.
   - `AuthError` maps to 401 `unauthenticated`, 403 `csrf_invalid` or 500 `internal_error` (store failure) as JSON.
   - `find_session` returns `Result`: a store failure must never look like "no session".
   - `NewSession` has a redacting `Debug`.
@@ -47,6 +56,11 @@ Future consumers are small backends, which will probably use Postgres.
   - The `AuthStore` trait (`async_trait`, shared as `Arc<dyn AuthStore>`) and `StoredSession`.
   - `StoreError` is a newtype over `Box<dyn Error + Send + Sync>`. Its `Display` prints the whole source chain.
   - `account_exists` has a default that refuses every account; only dev-login needs it.
+- **`tests/support/mod.rs`**
+  - A framework-neutral test client (`Req`, `Response`, `call`) over the public API, with an Actix and an axum backend.
+  - Used by `src/tests.rs`, `src/tests/idp.rs` and `tests/keycloak.rs`, so every scenario runs on both frameworks, in two separate runs (default features, and axum only). With both
+    features on, only Actix is tested, so CI needs both runs.
+  - The mock IdP is an axum server (a dev-dependency), whatever feature is under test.
 - **`src/tests.rs`**
   - HTTP tests against an in-memory `MemoryStore`.
   - The `fail_find` and `fail_delete` flags simulate store failures.

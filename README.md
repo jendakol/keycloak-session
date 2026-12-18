@@ -1,6 +1,6 @@
 # keycloak-session
 
-Keycloak (OIDC) login with server-side sessions for Actix-web 4, in the BFF pattern. The server runs the authorization
+Keycloak (OIDC) login with server-side sessions for Actix-web 4 or axum 0.8, in the BFF pattern. The server runs the authorization
 code flow with PKCE. The SPA gets only an http-only session cookie and a CSRF token; OIDC tokens stay on the server.
 The one exception is the logout redirect to Keycloak, which carries the ID token as `id_token_hint` in its URL, as
 RP-initiated logout requires.
@@ -10,9 +10,16 @@ RP-initiated logout requires.
 The crate is not on crates.io; depend on it through git and pin a tag or a revision:
 
 ```toml
-[dependencies]
+# Actix-web (default)
 keycloak-session = { git = "<repository URL>", tag = "v0.1.0" }
 ```
+
+```toml
+# axum
+keycloak-session = { git = "<repository URL>", tag = "v0.1.0", default-features = false, features = ["axum"] }
+```
+
+The web framework is a cargo feature (see Features); the login logic is shared and only the thin adapter differs.
 
 ## Usage
 
@@ -54,6 +61,8 @@ What you provide:
   - `account_exists` is needed only by the dev-login; the default refuses every account.
 - Your own "who am I" endpoint, which returns `csrf_token` to the SPA (send it with `Cache-Control: no-store`).
 
+Config and store are the same for both frameworks:
+
 ```rust
 use keycloak_session::{AuthConfig, AuthSession, Authenticator, ClientSecret, OidcConfig};
 
@@ -70,6 +79,11 @@ let config = AuthConfig {
     ..AuthConfig::new("my-app")
 };
 let auth = Authenticator::new(config, Arc::new(store))?; // once, outside HttpServer::new
+```
+
+Actix-web (feature `actix`):
+
+```rust
 HttpServer::new(move || {
     let auth = auth.clone();
     App::new()
@@ -84,6 +98,40 @@ async fn me(session: AuthSession) -> HttpResponse {
 }
 ```
 
+axum (feature `axum`): merge `auth.router()` into your router and make the `Authenticator` available from the state
+with `FromRef` (using it as the state itself works too). The `AuthSession` extractor reads it from there, so use
+the same `Authenticator` instance for the router and the state. Merge the router at the top level, not with
+`nest()`: a nested path would break the configured `redirect_url` and the state cookie path. The example's `Json`
+needs your own axum `json` feature; the library enables only `query`.
+
+```rust
+#[derive(Clone)]
+struct AppState {
+    auth: Authenticator,
+}
+
+impl FromRef<AppState> for Authenticator {
+    fn from_ref(state: &AppState) -> Authenticator {
+        state.auth.clone()
+    }
+}
+
+let app: Router = Router::new()
+    .route("/api/me", get(me))
+    .merge(auth.router())
+    .with_state(AppState { auth });
+
+async fn me(session: AuthSession) -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "account_id": session.account_id, "csrf_token": session.csrf_token })))
+}
+```
+
+Differences between the adapters:
+- Actix guards the routes by method, so a `POST /auth/login` falls through to your later services (e.g. an SPA
+  fallback). axum answers 405 for a wrong method on these paths, `HEAD` included.
+- Without `Authenticator::configure`, the Actix extractor fails closed with 500. With axum, a state without
+  `Authenticator` does not compile.
+
 The SPA sends the token back in the `X-CSRF-Token` header on every unsafe request (POST, PUT, PATCH, DELETE),
 including the logout. A plain HTML form can use a hidden `csrf_token` field for the logout instead.
 
@@ -93,8 +141,12 @@ The library logs through the `log` crate.
 
 | feature | |
 |---|---|
+| `actix` (default) | Actix-web 4: `Authenticator::configure` and the `AuthSession` extractor. |
+| `axum` | axum 0.8: `Authenticator::router` and the `AuthSession` extractor. Use `default-features = false`. |
 | `dev-login` | `GET <prefix>/dev-login`; also needs `Environment::Local`. Never in release builds. |
 | `test-support` | `Authenticator::create_session(account_id)` mints a session with no checks. Enable it from `[dev-dependencies]` only. |
+
+At least one of `actix` and `axum` is required (both together are fine).
 
 Login, callback and logout errors are plain text or redirects; only the extractor returns JSON.
 

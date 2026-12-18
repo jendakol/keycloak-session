@@ -5,17 +5,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use actix_web::cookie::Cookie;
-use actix_web::dev::{Service, ServiceResponse};
-use actix_web::http::{header, StatusCode};
-use actix_web::test::{self, TestRequest};
-use actix_web::{web, App, HttpResponse};
 use async_trait::async_trait;
 use chrono::Utc;
 use keycloak_session::*;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
+
+mod support;
+use support::{call, Cookie, Req, StatusCode};
 
 /// Must match the redirect and post-logout URIs in the realm; Keycloak never calls it.
 const APP_URL: &str = "http://localhost:8080";
@@ -86,22 +84,6 @@ fn config(issuer: &str) -> AuthConfig {
     }
 }
 
-async fn me(session: AuthSession) -> HttpResponse {
-    HttpResponse::Ok().body(session.account_id.to_string())
-}
-
-fn location(res: &ServiceResponse) -> String {
-    res.headers().get(header::LOCATION).unwrap().to_str().unwrap().to_string()
-}
-
-fn cookie(res: &ServiceResponse, name: &str) -> Cookie<'static> {
-    res.response()
-        .cookies()
-        .find(|c| c.name() == name)
-        .unwrap_or_else(|| panic!("no {name} cookie"))
-        .into_owned()
-}
-
 fn browser() -> reqwest::Client {
     reqwest::Client::builder()
         .cookie_store(true)
@@ -122,20 +104,18 @@ fn form_action(page: &str) -> String {
     form[start..start + form[start..].find('"').unwrap()].replace("&amp;", "&")
 }
 
-#[actix_web::test]
+#[tokio::test]
 #[ignore = "needs Docker"]
 async fn login_and_logout_against_keycloak() {
     let (_keycloak, issuer) = start_keycloak().await;
     let store = Arc::new(Store::default());
     let auth = Authenticator::new(config(&issuer), store.clone()).unwrap();
-    let app = test::init_service(App::new().configure(|c| auth.configure(c)).route("/me", web::get().to(me))).await;
-
     let start_login = || async {
-        let res = app.call(TestRequest::get().uri("/auth/login").to_request()).await.unwrap();
-        assert_eq!(res.status(), StatusCode::FOUND);
-        let to = location(&res);
+        let res = call(&auth, Req::get("/auth/login")).await;
+        assert_eq!(res.status, StatusCode::FOUND);
+        let to = res.location.clone().unwrap();
         assert!(to.starts_with(&format!("{issuer}/protocol/openid-connect/auth?")), "{to}");
-        (to, cookie(&res, "app-oidc"))
+        (to, res.cookie("app-oidc").clone())
     };
     let sign_in = |browser: reqwest::Client, to: String, user: &'static str| async move {
         let page = browser.get(&to).send().await.unwrap();
@@ -149,30 +129,27 @@ async fn login_and_logout_against_keycloak() {
             .unwrap();
         redirect_of(&res)
     };
-    let callback = |url: String, state: Cookie<'static>| {
+    let callback = |url: String, state: Cookie| {
         let path = url
             .strip_prefix(APP_URL)
             .filter(|p| p.starts_with("/auth/callback?"))
             .unwrap_or_else(|| panic!("not our callback: {url}"))
             .to_string();
-        let app = &app;
-        async move { app.call(TestRequest::get().uri(&path).cookie(state).to_request()).await.unwrap() }
+        let auth = &auth;
+        async move { call(auth, Req::get(&path).cookie(&state.name, &state.value)).await }
     };
 
     // A user with the role gets a session
     let alice = browser();
     let (to, state) = start_login().await;
     let res = callback(sign_in(alice.clone(), to, "alice").await, state).await;
-    assert_eq!(location(&res), "/");
-    let session = cookie(&res, "app-session");
+    assert_eq!(res.location.as_deref(), Some("/"));
+    let session = res.cookie("app-session").clone();
     assert_eq!(store.accounts.lock().unwrap()[0].1.as_deref(), Some("alice"));
 
-    let res = app
-        .call(TestRequest::get().uri("/me").cookie(session.clone()).to_request())
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(test::read_body(res).await, "1");
+    let res = call(&auth, Req::get("/whoami").cookie(&session.name, &session.value)).await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json(), serde_json::json!({"account": 1}));
 
     // Keycloak remembers the login: the next one skips the form
     let (to, _) = start_login().await;
@@ -181,24 +158,21 @@ async fn login_and_logout_against_keycloak() {
 
     // Logout ends both sessions
     let csrf = store.sessions.lock().unwrap().values().next().unwrap().csrf_token.clone();
-    let res = app
-        .call(
-            TestRequest::post()
-                .uri("/auth/logout")
-                .cookie(session.clone())
-                .insert_header((CSRF_HEADER, csrf))
-                .to_request(),
-        )
-        .await
-        .unwrap();
-    let to = location(&res);
+    let res = call(
+        &auth,
+        Req::post("/auth/logout")
+            .cookie(&session.name, &session.value)
+            .header(CSRF_HEADER, &csrf),
+    )
+    .await;
+    let to = res.location.clone().unwrap();
     assert!(to.starts_with(&format!("{issuer}/protocol/openid-connect/logout?")), "{to}");
     assert!(store.sessions.lock().unwrap().is_empty());
     let back = redirect_of(&alice.get(&to).send().await.unwrap());
     assert!(back.starts_with(&format!("{APP_URL}/login")), "{back}");
 
-    let res = app.call(TestRequest::get().uri("/me").cookie(session).to_request()).await.unwrap();
-    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let res = call(&auth, Req::get("/whoami").cookie(&session.name, &session.value)).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
     let (to, _) = start_login().await;
     let page = alice.get(&to).send().await.unwrap();
     assert_eq!(page.status(), reqwest::StatusCode::OK, "Keycloak still has the session");
@@ -206,6 +180,6 @@ async fn login_and_logout_against_keycloak() {
     // A user without the role is denied
     let (to, state) = start_login().await;
     let res = callback(sign_in(browser(), to, "bob").await, state).await;
-    assert_eq!(location(&res), "/login?error=denied");
+    assert_eq!(res.location.as_deref(), Some("/login?error=denied"));
     assert!(store.sessions.lock().unwrap().is_empty());
 }

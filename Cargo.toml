@@ -2,14 +2,15 @@
 name = "keycloak-session"
 version = "0.1.0"
 edition = "2021"
-description = "Keycloak (OIDC) login with server-side sessions and CSRF protection for Actix-web"
+description = "Keycloak (OIDC) login with server-side sessions and CSRF protection for Actix-web and Axum"
 license = "Apache-2.0"
 readme = "README.md"
 publish = false
 
 [dependencies]
-actix-web = "4.11"
+actix-web = { version = "4.11", optional = true }
 async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["query"], optional = true }
 base64 = "0.22"
 chrono = "0.4.42"
 hex = "0.4.3"
@@ -21,16 +22,27 @@ rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_urlencoded = { version = "0.7", optional = true }
 sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]
+# Both frameworks are always available to the tests; the mock IdP runs on axum.
+actix-web = "4.11"
+axum = { version = "0.8", features = ["json", "form", "query"] }
+http = "1"
+tokio = { version = "1", features = ["macros", "rt", "net"] }
+tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies"] }
 testcontainers = { version = "0.28", features = ["watchdog"] }
 
 [features]
+# The web framework adapters; enable the one you use. `actix` is the default, for axum use `default-features = false`.
+default = ["actix"]
+actix = ["dep:actix-web"]
+axum = ["dep:axum", "dep:serde_urlencoded"]
 # Debug login without Keycloak; also needs `Environment::Local` at runtime. Never enable in release builds.
 dev-login = []
 # `Authenticator::create_session` for tests; enable it from dev-dependencies only.

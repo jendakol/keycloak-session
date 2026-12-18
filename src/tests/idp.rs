@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use actix_web::cookie::Cookie;
-use actix_web::http::StatusCode;
-use actix_web::test::TestRequest;
-use actix_web::{web, App, HttpRequest, HttpResponse, HttpServer};
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::routing::{get, post};
+use axum::{Form, Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
 use openidconnect::core::{CoreHmacKey, CoreJwsSigningAlgorithm, CoreRsaPrivateSigningKey};
@@ -15,7 +15,8 @@ use openidconnect::{JsonWebKeyId, PrivateSigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{call, MemoryStore, Response};
+use super::support::{call, Cookie, Req, Response, StatusCode};
+use super::MemoryStore;
 use crate::*;
 
 const KEY_1: &str = include_str!("idp-key-1.pem");
@@ -37,9 +38,9 @@ struct Idp {
     token_requests: Mutex<Vec<(HashMap<String, String>, bool)>>,
 }
 
-async fn discovery(idp: web::Data<Idp>) -> HttpResponse {
+async fn discovery(State(idp): State<Arc<Idp>>) -> Json<Value> {
     let i = &idp.issuer;
-    HttpResponse::Ok().json(json!({
+    Json(json!({
         "issuer": i,
         "authorization_endpoint": format!("{i}/auth"),
         "token_endpoint": format!("{i}/token"),
@@ -51,51 +52,42 @@ async fn discovery(idp: web::Data<Idp>) -> HttpResponse {
     }))
 }
 
-async fn certs(idp: web::Data<Idp>) -> HttpResponse {
-    HttpResponse::Ok().json(&idp.jwks)
+async fn certs(State(idp): State<Arc<Idp>>) -> Json<Value> {
+    Json(idp.jwks.clone())
 }
 
-async fn token(req: HttpRequest, form: web::Form<HashMap<String, String>>, idp: web::Data<Idp>) -> HttpResponse {
+async fn token(State(idp): State<Arc<Idp>>, headers: HeaderMap, Form(form): Form<HashMap<String, String>>) -> Json<Value> {
     let basic = format!(
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("app:{SECRET}"))
     );
-    let authenticated = req.headers().get("authorization").and_then(|h| h.to_str().ok()) == Some(basic.as_str());
-    idp.token_requests.lock().unwrap().push((form.into_inner(), authenticated));
+    let authenticated = headers.get("authorization").and_then(|h| h.to_str().ok()) == Some(basic.as_str());
+    idp.token_requests.lock().unwrap().push((form, authenticated));
 
     let mut body = json!({"access_token": "at", "token_type": "Bearer", "expires_in": 300});
     if let Some(id_token) = idp.id_token.lock().unwrap().clone() {
         body["id_token"] = json!(id_token);
     }
-    HttpResponse::Ok().json(body)
+    Json(body)
 }
 
 async fn start_idp() -> Arc<Idp> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = format!("http://{}/realms/test", listener.local_addr().unwrap());
     let jwks = json!({ "keys": [rsa_key(KEY_1, "k1").as_verification_key()] });
-    let idp = web::Data::new(Idp {
+    let idp = Arc::new(Idp {
         issuer,
         jwks,
         ..Default::default()
     });
 
-    let data = idp.clone();
-    let server = HttpServer::new(move || {
-        App::new().app_data(data.clone()).service(
-            web::scope("/realms/test")
-                .route("/.well-known/openid-configuration", web::get().to(discovery))
-                .route("/certs", web::get().to(certs))
-                .route("/token", web::post().to(token)),
-        )
-    })
-    .workers(1)
-    .disable_signals()
-    .listen(listener)
-    .unwrap()
-    .run();
-    actix_web::rt::spawn(server);
-    idp.into_inner()
+    let app = Router::new()
+        .route("/realms/test/.well-known/openid-configuration", get(discovery))
+        .route("/realms/test/certs", get(certs))
+        .route("/realms/test/token", post(token))
+        .with_state(idp.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    idp
 }
 
 fn setup(idp: &Idp) -> (Authenticator, Arc<MemoryStore>) {
@@ -120,11 +112,11 @@ struct Started {
     state: String,
     nonce: String,
     challenge: String,
-    cookie: Cookie<'static>,
+    cookie: Cookie,
 }
 
 async fn start_login(auth: &Authenticator) -> Started {
-    let res = call(auth, TestRequest::get().uri("/auth/login")).await;
+    let res = call(auth, Req::get("/auth/login")).await;
     assert_eq!(res.status, StatusCode::FOUND);
     let url = Url::parse(res.location.as_deref().unwrap()).unwrap();
     let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
@@ -141,9 +133,7 @@ async fn start_login(auth: &Authenticator) -> Started {
 }
 
 async fn callback(auth: &Authenticator, started: &Started) -> Response {
-    let req = TestRequest::get()
-        .uri(&format!("/auth/callback?code={CODE}&state={}", started.state))
-        .cookie(Cookie::new("app-oidc", started.cookie.value().to_string()));
+    let req = Req::get(&format!("/auth/callback?code={CODE}&state={}", started.state)).cookie("app-oidc", &started.cookie.value);
     call(auth, req).await
 }
 
@@ -188,7 +178,7 @@ fn location(res: &Response) -> &str {
     res.location.as_deref().unwrap()
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn login_creates_a_session() {
     let idp = start_idp().await;
     let (auth, store) = setup(&idp);
@@ -198,8 +188,8 @@ async fn login_creates_a_session() {
 
     let res = callback(&auth, &started).await;
     assert_eq!((res.status, location(&res)), (StatusCode::FOUND, "/"));
-    assert!(!res.cookie("app-session").value().is_empty());
-    assert_eq!(res.cookie("app-oidc").max_age(), Some(actix_web::cookie::time::Duration::ZERO));
+    assert!(!res.cookie("app-session").value.is_empty());
+    assert_eq!(res.cookie("app-oidc").max_age, Some(0));
 
     assert_eq!(*store.accounts.lock().unwrap(), ["user-1"]);
     let sessions = store.sessions.lock().unwrap();
@@ -216,7 +206,7 @@ async fn login_creates_a_session() {
     assert_eq!(B64.encode(Sha256::digest(form["code_verifier"].as_bytes())), started.challenge);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn state_cannot_be_replayed() {
     let idp = start_idp().await;
     let (auth, store) = setup(&idp);
@@ -229,7 +219,7 @@ async fn state_cannot_be_replayed() {
     assert_eq!(store.sessions.lock().unwrap().len(), 1);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn missing_role_is_denied() {
     let idp = start_idp().await;
     let (auth, store) = setup(&idp);
@@ -255,7 +245,7 @@ async fn missing_role_is_denied() {
     assert!(store.sessions.lock().unwrap().is_empty());
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn invalid_id_tokens_are_rejected() {
     let idp = start_idp().await;
     let (auth, store) = setup(&idp);
@@ -310,7 +300,7 @@ async fn invalid_id_tokens_are_rejected() {
     assert!(store.accounts.lock().unwrap().is_empty());
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn missing_id_token_fails() {
     let idp = start_idp().await;
     let (auth, store) = setup(&idp);
@@ -319,16 +309,12 @@ async fn missing_id_token_fails() {
     assert!(store.sessions.lock().unwrap().is_empty());
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn forged_callbacks_do_not_end_a_login_in_flight() {
     let idp = start_idp().await;
     let (auth, store) = setup(&idp);
     let started = start_login(&auth).await;
-    let with_cookie = |uri: String| {
-        TestRequest::get()
-            .uri(&uri)
-            .cookie(Cookie::new("app-oidc", started.cookie.value().to_string()))
-    };
+    let with_cookie = |uri: String| Req::get(&uri).cookie("app-oidc", &started.cookie.value);
 
     for uri in [
         "/auth/callback?error=access_denied&state=forged",
@@ -348,23 +334,21 @@ async fn forged_callbacks_do_not_end_a_login_in_flight() {
     assert_eq!(store.sessions.lock().unwrap().len(), 1);
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn idp_error_ends_our_own_login() {
     let idp = start_idp().await;
     let (auth, _) = setup(&idp);
     let started = start_login(&auth).await;
     let res = call(
         &auth,
-        TestRequest::get()
-            .uri(&format!("/auth/callback?error=access_denied&state={}", started.state))
-            .cookie(Cookie::new("app-oidc", started.cookie.value().to_string())),
+        Req::get(&format!("/auth/callback?error=access_denied&state={}", started.state)).cookie("app-oidc", &started.cookie.value),
     )
     .await;
     assert_eq!(location(&res), "/login?error=denied");
-    assert_eq!(res.cookie("app-oidc").max_age(), Some(actix_web::cookie::time::Duration::ZERO));
+    assert_eq!(res.cookie("app-oidc").max_age, Some(0));
 }
 
-#[actix_web::test]
+#[tokio::test]
 async fn logout_ends_the_keycloak_session() {
     let idp = start_idp().await;
     let (auth, store) = setup(&idp);
@@ -375,10 +359,9 @@ async fn logout_ends_the_keycloak_session() {
     let session = res.cookie("app-session").clone();
     let csrf = store.sessions.lock().unwrap().values().next().unwrap().csrf_token.clone();
 
-    let req = TestRequest::post()
-        .uri("/auth/logout")
-        .cookie(Cookie::new("app-session", session.value().to_string()))
-        .insert_header((CSRF_HEADER, csrf));
+    let req = Req::post("/auth/logout")
+        .cookie("app-session", &session.value)
+        .header(CSRF_HEADER, &csrf);
     let res = call(&auth, req).await;
     let url = Url::parse(location(&res)).unwrap();
     let query: HashMap<_, _> = url.query_pairs().into_owned().collect();

@@ -1,20 +1,30 @@
-//! Keycloak (OIDC authorization code + PKCE) login with server-side sessions for Actix-web, in the BFF pattern:
+//! Keycloak (OIDC authorization code + PKCE) login with server-side sessions, in the BFF pattern:
 //! the SPA never sees tokens, only an http-only session cookie and a CSRF token.
 //!
-//! The application supplies an [`AuthConfig`] and an [`AuthStore`], calls [`Authenticator::configure`] on the `App`
-//! and takes [`AuthSession`] as an extractor in its handlers. See the README for the schema and the limits.
+//! The application supplies an [`AuthConfig`] and an [`AuthStore`] and takes [`AuthSession`] as an extractor in its
+//! handlers. The web framework is picked by a cargo feature:
+//! - `actix` (default): `Authenticator::configure` on the Actix-web 4 `App`.
+//! - `axum`: `Authenticator::router` merged into the axum 0.8 `Router`, with the `Authenticator` in the state.
+//!
+//! See the README for the schema and the limits.
+
+#[cfg(not(any(feature = "actix", feature = "axum")))]
+compile_error!("enable a web framework feature: `actix` (default) or `axum`");
+
+// The shared test client in `tests/support` refers to the crate by its public name.
+#[cfg(test)]
+extern crate self as keycloak_session;
 
 use std::sync::Arc;
 
-use actix_web::web;
-
 mod config;
+mod flow;
 mod oidc;
-mod routes;
 mod session;
 mod store;
 #[cfg(test)]
 mod tests;
+mod web;
 
 pub use config::{AuthConfig, ClientSecret, ConfigError, Environment, OidcConfig};
 #[cfg(any(test, feature = "test-support"))]
@@ -24,7 +34,7 @@ pub use store::{AuthStore, StoreError, StoredSession};
 
 use crate::oidc::Oidc;
 
-/// Build it once, outside `HttpServer::new`: the discovery cache and the used-state record must be shared by all workers.
+/// Build it once, outside `HttpServer::new` (Actix) or the router factory: the discovery cache and the used-state record must be shared by all workers.
 #[derive(Clone)]
 pub struct Authenticator(Arc<Inner>);
 
@@ -53,12 +63,6 @@ impl Authenticator {
         })))
     }
 
-    /// Registers the routes and the app data the [`AuthSession`] extractor needs. Call it on the `App`, not in a scope.
-    pub fn configure(&self, cfg: &mut web::ServiceConfig) {
-        cfg.app_data(web::Data::new(self.clone()));
-        routes::register(cfg, &self.0.config.route_prefix);
-    }
-
     /// Fail closed: login works only with the full OIDC config, the redirect URL and the client secret.
     pub fn is_enabled(&self) -> bool {
         self.0.oidc.is_enabled()
@@ -71,7 +75,7 @@ impl Authenticator {
     /// Creates a session for `account_id` with no role or account check. Tests only (feature `test-support`).
     #[cfg(any(test, feature = "test-support"))]
     pub async fn create_session(&self, account_id: i64) -> Result<NewSession, StoreError> {
-        routes::start_session(self, account_id, None).await
+        flow::start_session(self, account_id, None).await
     }
 
     pub(crate) fn config(&self) -> &AuthConfig {

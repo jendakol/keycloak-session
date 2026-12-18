@@ -300,10 +300,13 @@ checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "http 1.5.0",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "itoa",
  "matchit",
  "memchr",
@@ -311,10 +314,15 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_urlencoded",
  "sync_wrapper",
+ "tokio",
  "tower",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -333,6 +341,7 @@ dependencies = [
  "sync_wrapper",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -1741,21 +1750,25 @@ version = "0.1.0"
 dependencies = [
  "actix-web",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "chrono",
  "hex",
  "hmac 0.12.1",
+ "http 1.5.0",
  "log",
  "openidconnect",
  "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sha2 0.10.9",
  "subtle",
  "testcontainers",
  "thiserror 2.0.21",
  "tokio",
+ "tower",
 ]
 
 [[package]]
