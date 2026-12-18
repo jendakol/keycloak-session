@@ -53,8 +53,18 @@ pub(crate) struct VerifiedLogin {
 
 pub(crate) struct AuthorizeRedirect {
     pub(crate) url: Url,
-    /// `state.nonce.verifier` for the short-lived cookie (all url-safe base64, no dots inside).
+    /// `state.nonce.verifier.issued[.return_to]` for the short-lived cookie (all url-safe base64, no dots inside).
     pub(crate) cookie_value: String,
+}
+
+/// The verified content of the state cookie.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StateParts {
+    pub(crate) state: String,
+    pub(crate) nonce: String,
+    pub(crate) verifier: String,
+    /// Where to send the user after the login; already sanitized when it was stored.
+    pub(crate) return_to: Option<String>,
 }
 
 #[derive(Default)]
@@ -128,8 +138,8 @@ impl Oidc {
         sign_value(&self.cookie_key, value)
     }
 
-    /// Verifies the state cookie (signature and age) and returns `[state, nonce, verifier]`.
-    pub(crate) fn open_state_cookie(&self, signed: &str) -> Option<[String; 3]> {
+    /// Verifies the state cookie (signature and age) and returns its content.
+    pub(crate) fn open_state_cookie(&self, signed: &str) -> Option<StateParts> {
         open_state_cookie(&self.cookie_key, signed, unix_now())
     }
 
@@ -174,7 +184,8 @@ impl Oidc {
         )
     }
 
-    pub(crate) async fn authorize(&self) -> Result<AuthorizeRedirect, LoginError> {
+    /// `return_to` must already be sanitized with [`sanitize_return_to`].
+    pub(crate) async fn authorize(&self, return_to: Option<&str>) -> Result<AuthorizeRedirect, LoginError> {
         let metadata = self.metadata(false).await?;
         let client = self.client(&metadata)?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
@@ -184,10 +195,12 @@ impl Oidc {
             .set_pkce_challenge(challenge)
             .url();
 
-        Ok(AuthorizeRedirect {
-            url,
-            cookie_value: format!("{}.{}.{}.{}", state.secret(), nonce.secret(), verifier.secret(), unix_now()),
-        })
+        let mut cookie_value = format!("{}.{}.{}.{}", state.secret(), nonce.secret(), verifier.secret(), unix_now());
+        if let Some(target) = return_to {
+            cookie_value.push('.');
+            cookie_value.push_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(target));
+        }
+        Ok(AuthorizeRedirect { url, cookie_value })
     }
 
     /// Marks the state as used; false if it was seen already.
@@ -296,18 +309,45 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Checks the signature, then the signed `state.nonce.verifier.issued_at` timestamp.
-fn open_state_cookie(key: &[u8], signed: &str, now: u64) -> Option<[String; 3]> {
+const MAX_RETURN_TO_LEN: usize = 512;
+
+/// Only a same-origin absolute path is accepted (no scheme, no `//host`, no backslash or control characters);
+/// anything else yields None, so the caller falls back to `after_login_path`.
+pub(crate) fn sanitize_return_to(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let ok = raw.len() <= MAX_RETURN_TO_LEN
+        && raw.starts_with('/')
+        && !raw.starts_with("//")
+        && !raw.chars().any(|c| c.is_control() || c == '\\')
+        && !lower.starts_with("/%5c")
+        && !lower.starts_with("/%2f");
+    ok.then(|| raw.to_string())
+}
+
+/// Checks the signature, then the signed `state.nonce.verifier.issued_at[.return_to]` timestamp.
+fn open_state_cookie(key: &[u8], signed: &str, now: u64) -> Option<StateParts> {
     let value = verify_value(key, signed)?;
     let mut parts = value.split('.');
     let (state, nonce, verifier, issued) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let return_to = match parts.next() {
+        None => None,
+        Some(encoded) => {
+            let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded).ok()?;
+            Some(sanitize_return_to(std::str::from_utf8(&decoded).ok()?)?)
+        }
+    };
     if parts.next().is_some() {
         return None;
     }
 
     let issued: u64 = issued.parse().ok()?;
     let fresh = issued <= now.saturating_add(STATE_COOKIE_SKEW_SECS) && now.saturating_sub(issued) <= STATE_COOKIE_TTL.as_secs();
-    fresh.then(|| [state.to_string(), nonce.to_string(), verifier.to_string()])
+    fresh.then(|| StateParts {
+        state: state.to_string(),
+        nonce: nonce.to_string(),
+        verifier: verifier.to_string(),
+        return_to,
+    })
 }
 
 /// `value.hex(hmac_sha256(value))`
@@ -460,13 +500,56 @@ mod tests {
     #[test]
     fn state_cookie_fresh_is_accepted() {
         let signed = sign_value(b"key", "s.n.v.1000");
-        let expected = ["s", "n", "v"].map(String::from);
-        assert_eq!(open_state_cookie(b"key", &signed, 1000), Some(expected.clone()));
+        let expected = StateParts {
+            state: "s".into(),
+            nonce: "n".into(),
+            verifier: "v".into(),
+            return_to: None,
+        };
+        assert_eq!(open_state_cookie(b"key", &signed, 1000), Some(expected));
         assert_eq!(
-            open_state_cookie(b"key", &signed, 1000 + STATE_COOKIE_TTL.as_secs()),
-            Some(expected.clone())
+            open_state_cookie(b"key", &signed, 1000 + STATE_COOKIE_TTL.as_secs()).map(|p| p.state),
+            Some("s".into())
         );
-        assert_eq!(open_state_cookie(b"key", &signed, 1000 - STATE_COOKIE_SKEW_SECS), Some(expected));
+        assert_eq!(
+            open_state_cookie(b"key", &signed, 1000 - STATE_COOKIE_SKEW_SECS).map(|p| p.state),
+            Some("s".into())
+        );
+    }
+
+    #[test]
+    fn state_cookie_carries_the_return_target() {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("/recipes?a=1");
+        let signed = sign_value(b"key", &format!("s.n.v.1000.{encoded}"));
+        assert_eq!(
+            open_state_cookie(b"key", &signed, 1000).and_then(|p| p.return_to),
+            Some("/recipes?a=1".into())
+        );
+        // a signed but unsafe or malformed target invalidates the cookie
+        let evil = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("//evil.example");
+        assert!(open_state_cookie(b"key", &sign_value(b"key", &format!("s.n.v.1000.{evil}")), 1000).is_none());
+        assert!(open_state_cookie(b"key", &sign_value(b"key", "s.n.v.1000.!!"), 1000).is_none());
+    }
+
+    #[test]
+    fn return_target_must_be_a_local_path() {
+        for ok in ["/", "/recipes", "/r/abc?x=1#y"] {
+            assert_eq!(sanitize_return_to(ok).as_deref(), Some(ok));
+        }
+        for bad in [
+            "",
+            "recipes",
+            "//evil.example",
+            "/\\evil",
+            "/%5Cevil",
+            "/%2f/evil",
+            "https://evil.example",
+            "/a\nb",
+            "/a\u{7}",
+        ] {
+            assert!(sanitize_return_to(bad).is_none(), "{bad:?}");
+        }
+        assert!(sanitize_return_to(&format!("/{}", "a".repeat(MAX_RETURN_TO_LEN))).is_none());
     }
 
     #[test]

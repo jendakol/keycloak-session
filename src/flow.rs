@@ -5,7 +5,7 @@ use log::{info, warn};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
-use crate::oidc::{csrf_matches, hash_session_id, random_token, LoginError, STATE_COOKIE_TTL};
+use crate::oidc::{csrf_matches, hash_session_id, random_token, sanitize_return_to, LoginError, StateParts, STATE_COOKIE_TTL};
 use crate::session::{find_session, NewSession};
 use crate::store::{StoreError, StoredSession};
 use crate::Authenticator;
@@ -112,18 +112,25 @@ pub(crate) async fn start_session(auth: &Authenticator, account_id: i64, id_toke
     Ok(NewSession { id, csrf_token })
 }
 
-fn session_response(auth: &Authenticator, id: String) -> Reply {
-    Reply::redirect(auth.config().after_login_path.clone())
+fn session_response(auth: &Authenticator, id: String, return_to: Option<String>) -> Reply {
+    Reply::redirect(return_to.unwrap_or_else(|| auth.config().after_login_path.clone()))
         .with_cookie(session_cookie(auth, id, auth.session_ttl().num_seconds()))
         .with_cookie(state_cookie(auth, String::new(), 0))
 }
 
-pub(crate) async fn login(auth: &Authenticator) -> Reply {
+/// `?return_url=<local path>`: where to land after the login. Anything but a local path is ignored.
+#[derive(Deserialize, Default)]
+pub(crate) struct LoginParams {
+    pub return_url: Option<String>,
+}
+
+pub(crate) async fn login(auth: &Authenticator, params: LoginParams) -> Reply {
     if !auth.is_enabled() {
         return Reply::text(503, "Login is not configured");
     }
 
-    match auth.oidc().authorize().await {
+    let return_to = params.return_url.as_deref().and_then(sanitize_return_to);
+    match auth.oidc().authorize(return_to.as_deref()).await {
         Ok(redirect_to) => {
             let max_age = STATE_COOKIE_TTL.as_secs() as i64;
             Reply::redirect(redirect_to.url.as_str()).with_cookie(state_cookie(auth, auth.oidc().sign(&redirect_to.cookie_value), max_age))
@@ -148,11 +155,21 @@ pub(crate) async fn callback(auth: &Authenticator, params: CallbackParams, state
     // The signature and age are checked first: forged or stale cookies must not reach the state record or Keycloak
     let cookie = state_cookie_value.and_then(|value| auth.oidc().open_state_cookie(value));
     let state_matches = match (&params.state, &cookie) {
-        (Some(state), Some([cookie_state, ..])) => bool::from(cookie_state.as_bytes().ct_eq(state.as_bytes())),
+        (Some(state), Some(parts)) => bool::from(parts.state.as_bytes().ct_eq(state.as_bytes())),
         _ => false,
     };
     // Only an answer to our own login may end it: a forged link must not clear the state cookie
-    let (true, Some(state), Some([_, nonce, verifier])) = (state_matches, &params.state, &cookie) else {
+    let (
+        true,
+        Some(state),
+        Some(StateParts {
+            nonce,
+            verifier,
+            return_to,
+            ..
+        }),
+    ) = (state_matches, &params.state, cookie)
+    else {
         warn!("Login callback with an invalid state");
         return login_error(auth, LoginError::Failed, None);
     };
@@ -175,7 +192,7 @@ pub(crate) async fn callback(auth: &Authenticator, params: CallbackParams, state
         return login_error(auth, LoginError::Failed, clear);
     }
 
-    let verified = match auth.oidc().finish_login(code.clone(), verifier.clone(), nonce.clone()).await {
+    let verified = match auth.oidc().finish_login(code.clone(), verifier, nonce).await {
         Ok(v) => v,
         Err(e) => return login_error(auth, e, clear),
     };
@@ -200,7 +217,7 @@ pub(crate) async fn callback(auth: &Authenticator, params: CallbackParams, state
     match start_session(auth, account_id, Some(verified.id_token)).await {
         Ok(session) => {
             info!("Account {} logged in (sub {})", account_id, verified.sub);
-            session_response(auth, session.id)
+            session_response(auth, session.id, return_to)
         }
         Err(e) => {
             warn!("Could not store the session: {}", e);
@@ -274,7 +291,7 @@ pub(crate) async fn dev_login(auth: &Authenticator, account: i64) -> Reply {
         Ok(true) => match start_session(auth, account, None).await {
             Ok(session) => {
                 warn!("Dev login as account {}", account);
-                session_response(auth, session.id)
+                session_response(auth, session.id, None)
             }
             Err(e) => {
                 warn!("Could not store the session: {}", e);

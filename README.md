@@ -26,6 +26,9 @@ The web framework is a cargo feature (see Features); the login logic is shared a
 What you get:
 
 - `GET <prefix>/login` redirects to Keycloak; it returns 503 when OIDC is not fully configured.
+  - The optional `?return_url=<local path>` sets where the callback sends the user instead of `after_login_path`. Only an
+    absolute path on your own origin is accepted (no scheme, no `//host`, no backslash, at most 512 bytes); anything else
+    is ignored. It travels in the signed state cookie.
 - `GET <prefix>/callback`:
   - checks the signed state cookie, the state, PKCE, the nonce and the RS256 ID token (issuer and audience);
   - requires the role;

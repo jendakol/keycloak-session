@@ -116,7 +116,11 @@ struct Started {
 }
 
 async fn start_login(auth: &Authenticator) -> Started {
-    let res = call(auth, Req::get("/auth/login")).await;
+    start_login_at(auth, "/auth/login").await
+}
+
+async fn start_login_at(auth: &Authenticator, path: &str) -> Started {
+    let res = call(auth, Req::get(path)).await;
     assert_eq!(res.status, StatusCode::FOUND);
     let url = Url::parse(res.location.as_deref().unwrap()).unwrap();
     let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
@@ -204,6 +208,29 @@ async fn login_creates_a_session() {
     assert_eq!(form["code"], CODE);
     assert_eq!(form["redirect_uri"], "http://app.example/auth/callback");
     assert_eq!(B64.encode(Sha256::digest(form["code_verifier"].as_bytes())), started.challenge);
+}
+
+#[tokio::test]
+async fn login_returns_to_the_requested_local_path() {
+    let idp = start_idp().await;
+    let (auth, _store) = setup(&idp);
+    let started = start_login_at(&auth, "/auth/login?return_url=%2Frecipes%3Fq%3D1").await;
+    *idp.id_token.lock().unwrap() = Some(rs256(KEY_1, "k1", &claims(&idp, &started.nonce)));
+
+    let res = callback(&auth, &started).await;
+    assert_eq!((res.status, location(&res)), (StatusCode::FOUND, "/recipes?q=1"));
+}
+
+#[tokio::test]
+async fn login_ignores_a_foreign_return_target() {
+    let idp = start_idp().await;
+    let (auth, _store) = setup(&idp);
+    for target in ["https%3A%2F%2Fevil.example", "%2F%2Fevil.example", "%2F%5Cevil.example"] {
+        let started = start_login_at(&auth, &format!("/auth/login?return_url={target}")).await;
+        *idp.id_token.lock().unwrap() = Some(rs256(KEY_1, "k1", &claims(&idp, &started.nonce)));
+        let res = callback(&auth, &started).await;
+        assert_eq!(location(&res), "/", "{target}");
+    }
 }
 
 #[tokio::test]

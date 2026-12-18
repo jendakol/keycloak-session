@@ -82,8 +82,8 @@ fn csrf_of(headers: &HeaderMap) -> Option<&str> {
     headers.get(CSRF_HEADER).and_then(|h| h.to_str().ok())
 }
 
-async fn login(State(auth): State<Authenticator>) -> Response {
-    respond(flow::login(&auth).await)
+async fn login(State(auth): State<Authenticator>, Query(params): Query<flow::LoginParams>) -> Response {
+    respond(flow::login(&auth, params).await)
 }
 
 async fn callback(State(auth): State<Authenticator>, headers: HeaderMap, Query(params): Query<CallbackParams>) -> Response {

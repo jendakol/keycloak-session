@@ -55,8 +55,8 @@ fn cookie_of(req: &HttpRequest, name: &str) -> Option<String> {
     req.cookie(name).map(|c| c.value().to_string())
 }
 
-async fn login(auth: web::Data<Authenticator>) -> HttpResponse {
-    respond(flow::login(&auth).await)
+async fn login(params: web::Query<flow::LoginParams>, auth: web::Data<Authenticator>) -> HttpResponse {
+    respond(flow::login(&auth, params.into_inner()).await)
 }
 
 async fn callback(req: HttpRequest, params: web::Query<CallbackParams>, auth: web::Data<Authenticator>) -> HttpResponse {
